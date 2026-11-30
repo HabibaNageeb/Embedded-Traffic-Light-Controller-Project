@@ -1,0 +1,1136 @@
+// TableTrafficLight.c
+// Runs on TM4C123
+// Use a table implementation of a Moore finite state machine to operate a traffic light.
+// Daniel Valvano
+// February 2, 2015
+// Modified: car detector replaced by an HC-SR04 ultrasonic sensor
+// Modified: [I2C] I2C1 driver + DS3231 real-time clock (timestamps) added
+// Modified: [SPI] ST7735 128x160 color LCD on SSI1 (PD0-3, PD6) added
+// Modified: [INT] UART0 receive interrupt added (type R in the terminal to reset the violation count)
+// Modified: [METRICS] startup protocol benchmark + per-slot timing and error counters added
+// Modified: [I2C] RTC sets itself from the build date/time when it has lost power (RTC_AUTO_SET)
+/* This example accompanies the book
+"Embedded Systems: Real Time Interfacing to ARM Cortex M Microcontrollers",
+ISBN: 978-1463590154, Jonathan Valvano, copyright (c) 2018
+Copyright 2018 by Jonathan W. Valvano, valvano@mail.utexas.edu
+You may use, edit, run or distribute this file as long as the above copyright notice remains
+THIS SOFTWARE IS PROVIDED "AS IS". NO WARRANTIES, WHETHER EXPRESS, IMPLIED
+OR STATUTORY, INCLUDING, BUT NOT LIMITED TO, IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE APPLY TO THIS SOFTWARE.
+VALVANO SHALL NOT, IN ANY CIRCUMSTANCES, BE LIABLE FOR SPECIAL, INCIDENTAL,
+OR CONSEQUENTIAL DAMAGES, FOR ANY REASON WHATSOEVER.
+For more information about my classes, my research, and my books, see
+http://users.ece.utexas.edu/~valvano/
+*/
+/*
+// car detector = HC-SR04 ultrasonic sensor
+// HC-SR04 Vcc -> +5V (VBUS pin on the LaunchPad)
+// HC-SR04 GND -> GND (common ground with LaunchPad)
+// HC-SR04 Trig -> PE2 (output from TM4C, 3.3V pulse is enough)
+// HC-SR04 Echo -> PE3 (input to TM4C) through a voltage divider:
+// Echo --[1k]--+--[2k]-- GND
+// |
+// PE3 (5V -> ~3.3V)
+// south facing car detector connected to PE0 (1=car present)
+// south facing red light connected to PB5
+// south facing yellow light connected to PB4
+// south facing green light connected to PB3
+// north facing red light connected to PB2
+// north facing yellow light connected to PB1
+// north facing green light connected to PB0
+//
+// [I2C] DS3231 real-time clock on I2C1 (address 0x68)
+// DS3231 VCC -> +3.3V 
+// DS3231 GND -> GND
+// DS3231 SCL -> PA6 (I2C1SCL)
+// DS3231 SDA -> PA7 (I2C1SDA)
+// SCL and SDA need pull-ups to 3.3V (about 4.7k). 
+*/
+
+#include <stdint.h>
+#include "PLL.h"
+#include "SysTick.h"
+#define LIGHT (*((volatile uint32_t *)0x400050FC)) // PB5-0
+#define GPIO_PORTB_DIR_R (*((volatile uint32_t *)0x40005400))
+#define GPIO_PORTB_AFSEL_R (*((volatile uint32_t *)0x40005420))
+#define GPIO_PORTB_DEN_R (*((volatile uint32_t *)0x4000551C))
+#define GPIO_PORTB_AMSEL_R (*((volatile uint32_t *)0x40005528))
+#define GPIO_PORTB_PCTL_R (*((volatile uint32_t *)0x4000552C))
+#define SENSOR (*((volatile uint32_t *)0x4002400C)) // PE1-0
+#define TRIG (*((volatile uint32_t *)0x40024010)) // PE2
+#define ECHO (*((volatile uint32_t *)0x40024020)) // PE3
+#define GPIO_PORTE_DIR_R (*((volatile uint32_t *)0x40024400))
+#define GPIO_PORTE_AFSEL_R (*((volatile uint32_t *)0x40024420))
+#define GPIO_PORTE_DEN_R (*((volatile uint32_t *)0x4002451C))
+#define GPIO_PORTE_AMSEL_R (*((volatile uint32_t *)0x40024528))
+#define GPIO_PORTE_PCTL_R (*((volatile uint32_t *)0x4002452C))
+#define SYSCTL_RCGCGPIO_R (*((volatile uint32_t *)0x400FE608))
+#define SYSCTL_PRGPIO_R (*((volatile uint32_t *)0x400FEA08))
+#define NVIC_ST_RELOAD_R (*((volatile uint32_t *)0xE000E014))
+#define NVIC_ST_CURRENT_R (*((volatile uint32_t *)0xE000E018))
+#define DETECT_LED  (*((volatile uint32_t *)0x40025020)) //checkk
+#define GPIO_PORTF_DIR_R (*((volatile uint32_t *)0x40025400))
+#define GPIO_PORTF_AFSEL_R (*((volatile uint32_t *)0x40025420))
+#define GPIO_PORTF_DEN_R (*((volatile uint32_t *)0x4002551C))
+#define GPIO_PORTF_AMSEL_R (*((volatile uint32_t *)0x40025528))
+#define GPIO_PORTF_PCTL_R (*((volatile uint32_t *)0x4002552C))
+
+//-----------------UART0 registers (PA0=U0Rx, PA1=U0Tx ) ---------------
+#define SYSCTL_RCGCUART_R (*((volatile uint32_t *)0x400FE618))
+#define GPIO_PORTA_AFSEL_R (*((volatile uint32_t *)0x40004420))
+#define GPIO_PORTA_DEN_R (*((volatile uint32_t *)0x4000451C))
+#define GPIO_PORTA_AMSEL_R (*((volatile uint32_t *)0x40004528))
+#define GPIO_PORTA_PCTL_R (*((volatile uint32_t *)0x4000452C))
+#define UART0_DR_R (*((volatile uint32_t *)0x4000C000))
+#define UART0_FR_R (*((volatile uint32_t *)0x4000C018))
+#define UART0_IBRD_R (*((volatile uint32_t *)0x4000C024))
+#define UART0_FBRD_R (*((volatile uint32_t *)0x4000C028))
+#define UART0_LCRH_R (*((volatile uint32_t *)0x4000C02C))
+#define UART0_CTL_R (*((volatile uint32_t *)0x4000C030))
+#define UART_FR_TXFF 0x00000020 // TX FIFO full
+#define UART_FR_BUSY 0x00000008 // UART is still shifting bits out
+
+// UART0 registers for the receive interrupt, plus the NVIC
+#define UART0_IFLS_R (*((volatile uint32_t *)0x4000C034))
+#define UART0_IM_R (*((volatile uint32_t *)0x4000C038))
+#define UART0_RIS_R (*((volatile uint32_t *)0x4000C03C))
+#define UART0_ICR_R (*((volatile uint32_t *)0x4000C044))
+#define NVIC_EN0_R (*((volatile uint32_t *)0xE000E100))
+#define NVIC_PRI1_R (*((volatile uint32_t *)0xE000E404))
+#define UART_FR_RXFE 0x00000010 // RX FIFO empty
+#define UART_INT_RX 0x00000010 // RXIM / RXRIS / RXIC (FIFO reached trigger level)
+#define UART_INT_RT 0x00000040 // RTIM / RTRIS / RTIC (receive timeout)
+#define UART_DR_ERR 0x00000F00 // overrun, break, parity, framing error bits in DR
+
+// [I2C] extra registers: Port A open-drain select and I2C1
+#define GPIO_PORTA_ODR_R (*((volatile uint32_t *)0x4000450C))
+#define I2C1_MSA_R (*((volatile uint32_t *)0x40021000))
+#define I2C1_MCS_R (*((volatile uint32_t *)0x40021004))
+#define I2C1_MDR_R (*((volatile uint32_t *)0x40021008))
+#define I2C1_MTPR_R (*((volatile uint32_t *)0x4002100C))
+#define I2C1_MCR_R (*((volatile uint32_t *)0x40021020))
+#define SYSCTL_RCGCI2C_R (*((volatile uint32_t *)0x400FE620))
+#define SYSCTL_PRI2C_R (*((volatile uint32_t *)0x400FEA20))
+
+// ---------------- Ultrasonic settings ----------------
+// Bus clock = 80 MHz -> 1 SysTick count = 12.5 ns, 80 counts = 1 us
+#define CAR_DISTANCE_CM 5 // car "present" if within this distance (5 cm)
+#define NO_ECHO 0xFFFFFFFF // returned when nothing is detected
+#define ECHO_START_TIMEOUT 400000 // 5 ms : max wait for Echo to go high
+#define ECHO_MAX_COUNTS 2400000 // 30 ms : max Echo width (~5 m)
+#define READ_TIME_COUNTS 3200000 // 40 ms : every reading takes exactly this long
+#define COUNTS_PER_CM 4640 // 58 us per cm (round trip) * 80 counts/us
+
+// ---------------- [INT] UART receive interrupt variables ----------------
+// Written by the UART0 ISR, read by the main loop (so they are volatile).
+volatile uint8_t ResetRequest = 0; // set by the ISR when R is received
+volatile uint8_t LastRxChar = 0; // last character received 
+volatile uint32_t RxCount = 0; // number of characters received
+volatile uint32_t RxErrors = 0; // [METRICS] received characters with an overrun/break/parity/framing error
+
+// ---------------- [METRICS] I2C error counter ----------------
+uint32_t I2cErrors = 0; // number of failed I2C bytes/transfers (NACK, timeout, lost arbitration)
+
+// ---------------- UART functions ----------------
+// Sets up UART0 at 115200 baud, 8N1. Call after PLL_Init (80 MHz).
+// Also enables the receive interrupt (RX trigger level and receive timeout).
+void UART0_Init(void){
+  SYSCTL_RCGCUART_R |= 0x01; // activate UART0
+  SYSCTL_RCGCGPIO_R |= 0x01; // activate Port A
+  while((SYSCTL_PRGPIO_R&0x01) == 0){}; // wait for Port A clock
+  UART0_CTL_R &= ~0x01; // disable UART during setup
+  UART0_IBRD_R = 43; // 80 MHz / (16 * 115200) = 43.4028
+  UART0_FBRD_R = 26; // int(0.4028 * 64 + 0.5)
+  UART0_LCRH_R = 0x70; // 8 bit word, no parity, 1 stop, FIFOs enabled
+  UART0_IFLS_R &= ~0x3F; // RX FIFO trigger at 1/8 full (the timeout covers single characters)
+  UART0_IM_R |= (UART_INT_RX | UART_INT_RT); // arm RX and receive-timeout interrupts
+  UART0_CTL_R |= 0x01; // enable UART
+  GPIO_PORTA_AFSEL_R |= 0x03; // alt funct on PA1-0
+  GPIO_PORTA_DEN_R |= 0x03; // enable digital I/O on PA1-0
+  GPIO_PORTA_PCTL_R = (GPIO_PORTA_PCTL_R&0xFFFFFF00) + 0x00000011; // UART on PA1-0
+  GPIO_PORTA_AMSEL_R &= ~0x03; // disable analog on PA1-0
+  NVIC_PRI1_R = (NVIC_PRI1_R&0xFFFF00FF)|0x0000A000; // UART0 (IRQ 5) priority 5
+  NVIC_EN0_R = 1<<5; // enable IRQ 5 in the NVIC
+}
+
+// UART0 interrupt service routine. The name must match the UART0
+// entry in the vector table of your startup file (UART0_Handler).
+// Empties the RX FIFO, counts what arrived, and flags R / r for the main loop.
+// The count itself is reset in Violation_Check(), not here, so an increment
+// in the main loop can never overwrite the reset.
+void UART0_Handler(void){
+  uint32_t dr;
+  uint8_t c;
+  UART0_ICR_R = (UART_INT_RX | UART_INT_RT); // acknowledge both interrupt sources
+  while((UART0_FR_R&UART_FR_RXFE) == 0){ // read until the RX FIFO is empty
+    dr = UART0_DR_R;
+    if(dr & UART_DR_ERR){ // [METRICS] count characters received with errors
+      RxErrors++;
+    }
+    c = (uint8_t)(dr & 0xFF);
+    LastRxChar = c;
+    RxCount++;
+    if((c == 'R') || (c == 'r')){
+      ResetRequest = 1;
+    }
+  }
+}
+
+
+void UART0_OutChar(char c){
+  while((UART0_FR_R&UART_FR_TXFF) != 0){}; // wait while TX FIFO is full
+  UART0_DR_R = c;
+}
+
+void UART0_OutString(const char *s){
+  while(*s){
+    UART0_OutChar(*s);
+    s++;
+  }
+}
+
+void UART0_OutUDec(uint32_t n){
+  if(n >= 10){
+    UART0_OutUDec(n/10);
+  }
+  UART0_OutChar((char)('0' + (n%10)));
+}
+
+// Sends a trigger pulse and measures the echo pulse width with SysTick.
+// Always takes exactly 40 ms, so the traffic light timing stays accurate.
+// Returns distance in cm, or NO_ECHO if nothing was detected.
+uint32_t Ultrasonic_ReadCM(void){
+  uint32_t t0, start, elapsed, result;
+  TRIG = 0x04;
+  SysTick_Wait(800); // 10 us high trigger pulse
+  TRIG = 0;
+  NVIC_ST_RELOAD_R = 0x00FFFFFF; // SysTick free-runs as a stopwatch
+  NVIC_ST_CURRENT_R = 0;
+  t0 = NVIC_ST_CURRENT_R; // time when the reading started
+  result = NO_ECHO;
+  // wait for Echo to go high (or give up after 5 ms)
+  while((ECHO == 0) && (((t0 - NVIC_ST_CURRENT_R)&0x00FFFFFF) < ECHO_START_TIMEOUT)){}
+  if(ECHO){
+    start = NVIC_ST_CURRENT_R; // Echo went high: start timing
+    while(ECHO && (((start - NVIC_ST_CURRENT_R)&0x00FFFFFF) < ECHO_MAX_COUNTS)){}
+    elapsed = (start - NVIC_ST_CURRENT_R)&0x00FFFFFF;
+    if(elapsed < ECHO_MAX_COUNTS){
+      result = elapsed/COUNTS_PER_CM; // counts -> cm
+    }
+  }
+  // pad the rest of the 40 ms so every reading takes the same time
+  while(((t0 - NVIC_ST_CURRENT_R)&0x00FFFFFF) < READ_TIME_COUNTS){}
+  return result;
+}
+
+uint8_t History = 0; // last 3 readings, 1 bit each (1 = something close)
+uint32_t CarDetected = 0; // 1 = car in front of sensor 
+uint32_t LastDistance = NO_ECHO; // latest distance reading in cm
+uint32_t CurrentOut = 0; // light pattern currently on PB5-0 (used by uart display)
+
+// Takes one reading and updates CarDetected and the green LED.
+// A car counts as detected if at least 2 of the last 3 readings were close, which ignores single bad readings.
+void Sensor_Update(void){
+  uint32_t d, hit;
+  d = Ultrasonic_ReadCM();
+  LastDistance = d; // [FIX] was never stored, so the UART always showed "no echo"
+  hit = (d != NO_ECHO) && (d <= CAR_DISTANCE_CM);
+  History = ((History<<1)|hit)&0x07;
+  CarDetected = ((History&1) + ((History>>1)&1) + ((History>>2)&1)) >= 2;
+  if(CarDetected){
+    DETECT_LED = 0x08; // green LED ON = car detected
+  }else{
+    DETECT_LED = 0; // green LED OFF = no car
+  }
+}
+
+// =====================================================================
+// [I2C] I2C1 master driver (PA6 = SCL, PA7 = SDA, 100 kHz)
+// =====================================================================
+#define I2C_TIMEOUT 50000 // polling loops before giving up (~ms range)
+#define I2C_ERR_TIMEOUT 0x100 // our own error code (not an MCS bit)
+
+// I2CMCS bits when WRITING the register
+#define I2C_MCS_RUN 0x01
+#define I2C_MCS_START 0x02
+#define I2C_MCS_STOP 0x04
+#define I2C_MCS_ACK 0x08
+// I2CMCS bits when READING the register
+#define I2C_MCS_BUSY 0x01
+#define I2C_MCS_ARBLST 0x10
+#define I2C_MCS_ERRORS 0x1E // ERROR, ADRACK, DATACK, ARBLST
+
+// Enables Port A and I2C1, sets PA6/PA7 to I2C1, 100 kHz master.
+// Only touches PA7-6, so it does not disturb UART0 on PA1-0.
+// SCL period = 2*(SCL_LP+SCL_HP)*(TPR+1)*SYSCLK period
+// TPR = 80 MHz / (2*10*100 kHz) - 1 = 39
+void I2C1_Init(void){
+  SYSCTL_RCGCI2C_R |= 0x02; // activate I2C1
+  SYSCTL_RCGCGPIO_R |= 0x01; // activate Port A
+  while((SYSCTL_PRI2C_R&0x02) == 0){}; // wait for clocks to stabilize
+  while((SYSCTL_PRGPIO_R&0x01) == 0){};
+  GPIO_PORTA_AFSEL_R |= 0xC0; // PA7-6 alternate function
+  GPIO_PORTA_ODR_R |= 0x80; // PA7 (SDA) open drain
+  GPIO_PORTA_DEN_R |= 0xC0; // enable digital I/O on PA7-6
+  GPIO_PORTA_PCTL_R = (GPIO_PORTA_PCTL_R&0x00FFFFFF)|0x33000000; // I2C1 on PA7-6
+  GPIO_PORTA_AMSEL_R &= ~0xC0; // disable analog functionality on PA7-6
+  I2C1_MCR_R = 0x00000010; // master mode
+  I2C1_MTPR_R = 39; // 100 kHz
+}
+
+// Waits until the controller is not busy.
+// Returns 0 if OK, otherwise the MCS error bits (or I2C_ERR_TIMEOUT).
+static uint32_t I2C_Wait(void){
+  volatile uint32_t delay;
+  uint32_t timeout = I2C_TIMEOUT;
+  for(delay = 0; delay < 10; delay++){} // BUSY is not set instantly after RUN
+  while(I2C1_MCS_R & I2C_MCS_BUSY){
+    if(--timeout == 0){
+      return I2C_ERR_TIMEOUT;
+    }
+  }
+  return I2C1_MCS_R & I2C_MCS_ERRORS;
+}
+
+// Waits for the current byte; on error releases the bus with a STOP.
+static uint32_t I2C_Done(void){
+  uint32_t err = I2C_Wait();
+  if(err){
+    I2cErrors++; // [METRICS] count every failed transfer
+  }
+  if(err && !(err & I2C_MCS_ARBLST)){
+    I2C1_MCS_R = I2C_MCS_STOP; // free the bus (not needed after lost arbitration)
+  }
+  return err;
+}
+
+// Writes n bytes to a device, starting at register reg.
+// Returns 0 on success, nonzero on error.
+static uint32_t I2C_WriteRegs(uint8_t addr, uint8_t reg, const uint8_t *data, uint8_t n){
+  uint32_t err;
+  uint8_t i;
+  I2C1_MSA_R = (uint32_t)addr << 1; // R/S = 0 : transmit
+  I2C1_MDR_R = reg; // first byte = register pointer
+  if(n == 0){
+    I2C1_MCS_R = I2C_MCS_START | I2C_MCS_STOP | I2C_MCS_RUN;
+  }else{
+    I2C1_MCS_R = I2C_MCS_START | I2C_MCS_RUN;
+  }
+  err = I2C_Done();
+  if(err){ return err; }
+  for(i = 0; i < n; i++){
+    I2C1_MDR_R = data[i];
+    if(i == (uint8_t)(n - 1)){
+      I2C1_MCS_R = I2C_MCS_STOP | I2C_MCS_RUN; // last byte
+    }else{
+      I2C1_MCS_R = I2C_MCS_RUN;
+    }
+    err = I2C_Done();
+    if(err){ return err; }
+  }
+  return 0;
+}
+
+// Reads n bytes (n >= 1) from a device, starting at register reg.
+// Uses a repeated START between the register write and the read.
+// Returns 0 on success, nonzero on error.
+static uint32_t I2C_ReadRegs(uint8_t addr, uint8_t reg, uint8_t *data, uint8_t n){
+  uint32_t err, cmd;
+  uint8_t i;
+  if(n == 0){ return 0; }
+  I2C1_MSA_R = (uint32_t)addr << 1; // R/S = 0 : transmit register pointer
+  I2C1_MDR_R = reg;
+  I2C1_MCS_R = I2C_MCS_START | I2C_MCS_RUN; // no STOP -> repeated START next
+  err = I2C_Done();
+  if(err){ return err; }
+  I2C1_MSA_R = ((uint32_t)addr << 1) | 0x01; // R/S = 1 : receive
+  for(i = 0; i < n; i++){
+    if(n == 1){
+      cmd = I2C_MCS_START | I2C_MCS_STOP | I2C_MCS_RUN; // single byte, NACK + STOP
+    }else if(i == 0){
+      cmd = I2C_MCS_START | I2C_MCS_ACK | I2C_MCS_RUN; // first of many
+    }else if(i == (uint8_t)(n - 1)){
+      cmd = I2C_MCS_STOP | I2C_MCS_RUN; // last byte, NACK + STOP
+    }else{
+      cmd = I2C_MCS_ACK | I2C_MCS_RUN; // middle bytes
+    }
+    I2C1_MCS_R = cmd;
+    err = I2C_Done();
+    if(err){ return err; }
+    data[i] = (uint8_t)(I2C1_MDR_R & 0xFF);
+  }
+  return 0;
+}
+
+// =====================================================================
+// [I2C] DS3231 real-time clock
+// Registers 0x00-0x06: seconds, minutes, hours, weekday, date, month, year
+// (all BCD). Registers are read/written 7 bytes at a time.
+// =====================================================================
+#define RTC_ADDR 0x68 // DS3231 7-bit I2C address
+#define RTC_REG_TIME 0x00
+#define RTC_REG_STATUS 0x0F // bit 7 = oscillator-stopped flag
+
+// Set to 1 for ONE run to program RTC_Initial into the RTC, then set it
+// back to 0 and reflash. Otherwise the time resets on every boot.
+#define RTC_SET_ON_BOOT 0
+
+// Set to 1 to let the board set the clock by itself from the date and time the
+// program was compiled (__DATE__ and __TIME__). It only does this when the
+// DS3231 has lost power or still shows a year earlier than the build year, so a clock that is already running is left alone. Ignored if RTC_SET_ON_BOOT is 1.
+#define RTC_AUTO_SET 1
+
+typedef struct {
+  uint8_t sec; // 0-59
+  uint8_t min; // 0-59
+  uint8_t hour; // 0-23 (24-hour mode)
+  uint8_t weekday; // 1-7 (you decide which day is 1)
+  uint8_t date; // 1-31
+  uint8_t month; // 1-12
+  uint8_t year; // 0-99 (2000 + year)
+} RTC_Time;
+
+#if RTC_SET_ON_BOOT
+// sec, min, hour, weekday, date, month, year  
+const RTC_Time RTC_Initial = {0, 0, 12, 4, 27, 11, 26};
+#endif
+
+static uint8_t BCD2Bin(uint8_t b){
+  return (uint8_t)((b >> 4) * 10 + (b & 0x0F));
+}
+static uint8_t Bin2BCD(uint8_t v){
+  return (uint8_t)(((v / 10) << 4) | (v % 10));
+}
+
+// Reads the current date and time. Returns 0 on success.
+uint32_t RTC_GetTime(RTC_Time *t){
+  uint8_t raw[7];
+  uint32_t err = I2C_ReadRegs(RTC_ADDR, RTC_REG_TIME, raw, 7);
+  if(err == 0){
+    t->sec = BCD2Bin(raw[0] & 0x7F);
+    t->min = BCD2Bin(raw[1] & 0x7F);
+    t->hour = BCD2Bin(raw[2] & 0x3F); // 24-hour mode
+    t->weekday = BCD2Bin(raw[3] & 0x07);
+    t->date = BCD2Bin(raw[4] & 0x3F);
+    t->month = BCD2Bin(raw[5] & 0x1F); // bit 7 = century flag, ignored
+    t->year = BCD2Bin(raw[6]);
+  }
+  return err;
+}
+
+// Sets the date and time (24-hour mode) and clears the oscillator-stopped
+// flag. Returns 0 on success.
+uint32_t RTC_SetTime(const RTC_Time *t){
+  uint8_t raw[7];
+  uint8_t zero = 0;
+  uint32_t err;
+  raw[0] = Bin2BCD(t->sec);
+  raw[1] = Bin2BCD(t->min);
+  raw[2] = Bin2BCD(t->hour);
+  raw[3] = Bin2BCD(t->weekday);
+  raw[4] = Bin2BCD(t->date);
+  raw[5] = Bin2BCD(t->month);
+  raw[6] = Bin2BCD(t->year);
+  err = I2C_WriteRegs(RTC_ADDR, RTC_REG_TIME, raw, 7);
+  if(err == 0){
+    err = I2C_WriteRegs(RTC_ADDR, RTC_REG_STATUS, &zero, 1); // clear OSF
+  }
+  return err;
+}
+
+// Formats a time as "YYYY-MM-DD HH:MM:SS". buf must hold 20 bytes.
+// Handy for sending timestamps over UART or storing them in SPI flash.
+void RTC_Format(const RTC_Time *t, char *buf){
+  buf[0] = '2'; buf[1] = '0';
+  buf[2] = (char)('0' + t->year / 10); buf[3] = (char)('0' + t->year % 10);
+  buf[4] = '-';
+  buf[5] = (char)('0' + t->month / 10); buf[6] = (char)('0' + t->month % 10);
+  buf[7] = '-';
+  buf[8] = (char)('0' + t->date / 10); buf[9] = (char)('0' + t->date % 10);
+  buf[10] = ' ';
+  buf[11] = (char)('0' + t->hour / 10); buf[12] = (char)('0' + t->hour % 10);
+  buf[13] = ':';
+  buf[14] = (char)('0' + t->min / 10); buf[15] = (char)('0' + t->min % 10);
+  buf[16] = ':';
+  buf[17] = (char)('0' + t->sec / 10); buf[18] = (char)('0' + t->sec % 10);
+  buf[19] = 0;
+}
+
+// Fills t from the compiler's __DATE__ ("Nov 24 2026") and __TIME__ ("14:30:05").
+static void RTC_BuildTime(RTC_Time *t){
+  static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  static const uint8_t dayTable[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+  const char *d = __DATE__;
+  const char *h = __TIME__;
+  uint8_t i;
+  uint32_t y, m = 1;
+  for(i = 0; i < 12; i++){
+    if((d[0] == months[3*i]) && (d[1] == months[3*i+1]) && (d[2] == months[3*i+2])){
+      m = (uint32_t)(i + 1);
+    }
+  }
+  t->month = (uint8_t)m;
+  t->date = (uint8_t)(((d[4] == ' ') ? 0 : (d[4] - '0')) * 10 + (d[5] - '0'));
+  t->year = (uint8_t)((d[9] - '0') * 10 + (d[10] - '0'));
+  t->hour = (uint8_t)((h[0] - '0') * 10 + (h[1] - '0'));
+  t->min = (uint8_t)((h[3] - '0') * 10 + (h[4] - '0'));
+  t->sec = (uint8_t)((h[6] - '0') * 10 + (h[7] - '0'));
+  y = 2000 + t->year; // day of week (Sakamoto's method, 0 = Sunday)
+  if(m < 3){ y--; }
+  t->weekday = (uint8_t)(((y + y/4 - y/100 + y/400 + dayTable[m-1] + t->date) % 7) + 1);
+}
+
+// Sets the RTC from the build time if the DS3231 lost power (oscillator-stopped
+// flag set) or its year is earlier than the build year. Returns 0 on success.
+uint32_t RTC_AutoSet(void){
+  RTC_Time now, build;
+  uint8_t status;
+  uint32_t err = RTC_GetTime(&now);
+  if(err){ return err; }
+  err = I2C_ReadRegs(RTC_ADDR, RTC_REG_STATUS, &status, 1);
+  if(err){ return err; }
+  RTC_BuildTime(&build);
+  if((status & 0x80) || (now.year < build.year)){
+    err = RTC_SetTime(&build); // also clears the oscillator-stopped flag
+  }
+  return err;
+}
+
+// ---------------- [I2C] violation timestamps ----------------
+RTC_Time RTC_Now; // latest time read from the RTC
+RTC_Time LastViolation; // time of the most recent violation
+char ViolationBuf[20]; // LastViolation as "YYYY-MM-DD HH:MM:SS"
+const char *LastViolationText = "none"; // text shown on the UART monitor
+uint32_t ViolationCount = 0; // number of violations logged
+uint32_t RTC_Error = 0; // 0 = last RTC access OK, else I2C error bits
+uint32_t PrevViolating = 0; // violation condition at the previous check
+
+// A violation = car detected while the SOUTH light is RED (same condition the UART and LCD alerts use). Logs the time once each time the condition starts.
+void Violation_Check(void){
+  uint32_t violating = CarDetected && (CurrentOut & 0x20); // PB5 = south red
+  if(ResetRequest){ // R was typed in the terminal (flag set by the UART0 ISR)
+    ResetRequest = 0;
+    ViolationCount = 0;
+  }
+  if(violating && !PrevViolating){
+    ViolationCount++;
+    RTC_Error = RTC_GetTime(&LastViolation);
+    if(RTC_Error == 0){
+      RTC_Format(&LastViolation, ViolationBuf);
+      LastViolationText = ViolationBuf;
+    }else{
+      LastViolationText = "time unavailable";
+    }
+  }
+  PrevViolating = violating;
+}
+
+// =====================================================================
+// [SPI] ST7735 128x160 color LCD on SSI1 (Port D)
+// LCD SCK  -> PD0 (SSI1Clk)
+// LCD CS   -> PD1 (SSI1Fss, driven by the SSI hardware)
+// LCD A0/DC-> PD2 (GPIO: 0 = command, 1 = data)
+// LCD SDA  -> PD3 (SSI1Tx = MOSI)
+// LCD RESET-> PD6 (GPIO)
+// LCD VCC  -> +3.3V, GND -> GND, LED/BL -> +3.3V
+// (Port A stays free for UART0 and I2C1, so no conflict.)
+// =====================================================================
+#define SYSCTL_RCGCSSI_R (*((volatile uint32_t *)0x400FE61C))
+#define SYSCTL_PRSSI_R (*((volatile uint32_t *)0x400FEA1C))
+#define GPIO_PORTD_DIR_R (*((volatile uint32_t *)0x40007400))
+#define GPIO_PORTD_AFSEL_R (*((volatile uint32_t *)0x40007420))
+#define GPIO_PORTD_DEN_R (*((volatile uint32_t *)0x4000751C))
+#define GPIO_PORTD_AMSEL_R (*((volatile uint32_t *)0x40007528))
+#define GPIO_PORTD_PCTL_R (*((volatile uint32_t *)0x4000752C))
+#define SSI1_CR0_R (*((volatile uint32_t *)0x40009000))
+#define SSI1_CR1_R (*((volatile uint32_t *)0x40009004))
+#define SSI1_DR_R (*((volatile uint32_t *)0x40009008))
+#define SSI1_SR_R (*((volatile uint32_t *)0x4000900C))
+#define SSI1_CPSR_R (*((volatile uint32_t *)0x40009010))
+#define LCD_DC (*((volatile uint32_t *)0x40007010)) // PD2
+#define LCD_RESET (*((volatile uint32_t *)0x40007100)) // PD6
+#define SSI_SR_BSY 0x10 // SSI busy
+#define SSI_SR_TNF 0x02 // TX FIFO not full
+
+#define LCD_W 128
+#define LCD_H 160
+#define LCD_COLS 21 // 128 / 6 pixels per character
+#define LCD_COL_OFFSET 2 // shifts everything on the LCD right by this many pixels (fixes cut-off text)
+#define LCD_ROW_OFFSET 1 // shifts everything on the LCD down by this many pixels. Try 0 to 3 if still off
+#define COLOR_BLACK 0x0000
+#define COLOR_WHITE 0xFFFF
+#define COLOR_RED 0xF800
+#define COLOR_GREEN 0x07E0
+#define COLOR_YELLOW 0xFFE0
+#define COLOR_CYAN 0x07FF
+
+char NowText[20] = "--"; // current RTC time as text (shared by UART and LCD)
+
+// Sets up SSI1 as a 10 MHz SPI master, mode 0, 8-bit. Call after PLL_Init (80 MHz).
+void SSI1_Init(void){
+  SYSCTL_RCGCSSI_R |= 0x02; // activate SSI1
+  SYSCTL_RCGCGPIO_R |= 0x08; // activate Port D
+  while((SYSCTL_PRGPIO_R&0x08) == 0){};
+  GPIO_PORTD_AFSEL_R |= 0x0B; // alt funct on PD0, PD1, PD3
+  GPIO_PORTD_AFSEL_R &= ~0x44; // PD2, PD6 are plain GPIO
+  GPIO_PORTD_PCTL_R = (GPIO_PORTD_PCTL_R&~0x0F00FFFF)|0x00002022; // SSI1 on PD0, PD1, PD3
+  GPIO_PORTD_DIR_R |= 0x44; // PD2 (D/C) and PD6 (RESET) are outputs
+  GPIO_PORTD_DEN_R |= 0x4F; // digital I/O on PD0-3, PD6
+  GPIO_PORTD_AMSEL_R &= ~0x4F; // no analog
+  SSI1_CR1_R = 0; // disable SSI, master mode
+  SSI1_CPSR_R = 8; // 80 MHz / 8 = 10 MHz
+  SSI1_CR0_R = 0x07; // SCR=0, SPH=0, SPO=0, Freescale SPI, 8-bit data
+  SSI1_CR1_R |= 0x02; // enable SSI
+}
+
+static void LCD_Cmd(uint8_t c){
+  while(SSI1_SR_R&SSI_SR_BSY){}; // let previous bytes finish before changing D/C
+  LCD_DC = 0;
+  SSI1_DR_R = c;
+  while(SSI1_SR_R&SSI_SR_BSY){};
+}
+
+static void LCD_Data(uint8_t d){
+  while((SSI1_SR_R&SSI_SR_TNF) == 0){};
+  LCD_DC = 0x04;
+  SSI1_DR_R = d;
+}
+
+static void LCD_Pixel(uint16_t color){
+  LCD_Data((uint8_t)(color>>8));
+  LCD_Data((uint8_t)(color&0xFF));
+}
+
+// Init sequence for ST7735R. Format: cmd, nargs, args...
+// If nargs has bit 7 set: no args, next byte = delay in 10 ms units. cmd 0 = end.
+static const uint8_t LCD_InitCmds[] = {
+  0x01, 0x80, 15, // software reset, 150 ms
+  0x11, 0x80, 50, // sleep out, 500 ms
+  0xB1, 3, 0x01, 0x2C, 0x2D, // frame rate control
+  0xB2, 3, 0x01, 0x2C, 0x2D,
+  0xB3, 6, 0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D,
+  0xB4, 1, 0x07, // display inversion control
+  0xC0, 3, 0xA2, 0x02, 0x84, // power control
+  0xC1, 1, 0xC5,
+  0xC2, 2, 0x0A, 0x00,
+  0xC3, 2, 0x8A, 0x2A,
+  0xC4, 2, 0x8A, 0xEE,
+  0xC5, 1, 0x0E, // VCOM
+  0x20, 0, // inversion off
+  0x36, 1, 0xC0, // memory access: portrait, RGB color order (0xC8 swaps red and blue on this panel)
+  0x3A, 1, 0x05, // 16-bit color (RGB565)
+  0x2A, 4, 0x00, 0x00, 0x00, 0x7F, // columns 0-127
+  0x2B, 4, 0x00, 0x00, 0x00, 0x9F, // rows 0-159
+  0xE0, 16, 0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2D,
+            0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10, // gamma +
+  0xE1, 16, 0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D,
+            0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10, // gamma -
+  0x13, 0x80, 1, // normal display on, 10 ms
+  0x29, 0x80, 10, // display on, 100 ms
+  0x00};
+
+// Selects the rectangle that following LCD_Pixel() calls fill (left to right, top to bottom)
+static void LCD_SetWindow(uint8_t x0, uint8_t y0, uint8_t x1, uint8_t y1){
+  LCD_Cmd(0x2A); // column address
+  LCD_Data(0); LCD_Data((uint8_t)(x0 + LCD_COL_OFFSET)); LCD_Data(0); LCD_Data((uint8_t)(x1 + LCD_COL_OFFSET));
+  LCD_Cmd(0x2B); // row address
+  LCD_Data(0); LCD_Data((uint8_t)(y0 + LCD_ROW_OFFSET)); LCD_Data(0); LCD_Data((uint8_t)(y1 + LCD_ROW_OFFSET));
+  LCD_Cmd(0x2C); // memory write
+}
+
+void LCD_FillRect(uint8_t x, uint8_t y, uint8_t w, uint8_t h, uint16_t color){
+  uint32_t n = (uint32_t)w * h;
+  LCD_SetWindow(x, y, (uint8_t)(x+w-1), (uint8_t)(y+h-1));
+  while(n){
+    LCD_Pixel(color);
+    n--;
+  }
+}
+
+// 5x7 font, uppercase only (lowercase is shown as uppercase). Column data, bit0 = top.
+static const char FontMap[] = " -:.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ*!=/";
+static const uint8_t Font5x7[][5] = {
+  {0x00,0x00,0x00,0x00,0x00}, // space
+  {0x08,0x08,0x08,0x08,0x08}, // -
+  {0x00,0x36,0x36,0x00,0x00}, // :
+  {0x00,0x60,0x60,0x00,0x00}, // .
+  {0x3E,0x51,0x49,0x45,0x3E}, // 0
+  {0x00,0x42,0x7F,0x40,0x00}, // 1
+  {0x42,0x61,0x51,0x49,0x46}, // 2
+  {0x21,0x41,0x45,0x4B,0x31}, // 3
+  {0x18,0x14,0x12,0x7F,0x10}, // 4
+  {0x27,0x45,0x45,0x45,0x39}, // 5
+  {0x3C,0x4A,0x49,0x49,0x30}, // 6
+  {0x01,0x71,0x09,0x05,0x03}, // 7
+  {0x36,0x49,0x49,0x49,0x36}, // 8
+  {0x06,0x49,0x49,0x29,0x1E}, // 9
+  {0x7E,0x11,0x11,0x11,0x7E}, // A
+  {0x7F,0x49,0x49,0x49,0x36}, // B
+  {0x3E,0x41,0x41,0x41,0x22}, // C
+  {0x7F,0x41,0x41,0x22,0x1C}, // D
+  {0x7F,0x49,0x49,0x49,0x41}, // E
+  {0x7F,0x09,0x09,0x09,0x01}, // F
+  {0x3E,0x41,0x49,0x49,0x7A}, // G
+  {0x7F,0x08,0x08,0x08,0x7F}, // H
+  {0x00,0x41,0x7F,0x41,0x00}, // I
+  {0x20,0x40,0x41,0x3F,0x01}, // J
+  {0x7F,0x08,0x14,0x22,0x41}, // K
+  {0x7F,0x40,0x40,0x40,0x40}, // L
+  {0x7F,0x02,0x0C,0x02,0x7F}, // M
+  {0x7F,0x04,0x08,0x10,0x7F}, // N
+  {0x3E,0x41,0x41,0x41,0x3E}, // O
+  {0x7F,0x09,0x09,0x09,0x06}, // P
+  {0x3E,0x41,0x51,0x21,0x5E}, // Q
+  {0x7F,0x09,0x19,0x29,0x46}, // R
+  {0x46,0x49,0x49,0x49,0x31}, // S
+  {0x01,0x01,0x7F,0x01,0x01}, // T
+  {0x3F,0x40,0x40,0x40,0x3F}, // U
+  {0x1F,0x20,0x40,0x20,0x1F}, // V
+  {0x3F,0x40,0x38,0x40,0x3F}, // W
+  {0x63,0x14,0x08,0x14,0x63}, // X
+  {0x07,0x08,0x70,0x08,0x07}, // Y
+  {0x61,0x51,0x49,0x45,0x43}, // Z
+  {0x14,0x08,0x3E,0x08,0x14}, // *
+  {0x00,0x00,0x5F,0x00,0x00}, // !
+  {0x14,0x14,0x14,0x14,0x14}, // =
+  {0x20,0x10,0x08,0x04,0x02}};// /
+
+// Draws one 6x8 character cell (5 columns + 1 blank column, 1 blank row) at pixel (x,y)
+void LCD_DrawChar(uint8_t x, uint8_t y, char c, uint16_t fg, uint16_t bg){
+  uint8_t i, col, row;
+  const uint8_t *g = Font5x7[0];
+  if((c >= 'a') && (c <= 'z')){ c = (char)(c - 32); }
+  for(i = 0; FontMap[i]; i++){
+    if(FontMap[i] == c){ g = Font5x7[i]; break; }
+  }
+  LCD_SetWindow(x, y, (uint8_t)(x+5), (uint8_t)(y+7));
+  for(row = 0; row < 8; row++){
+    for(col = 0; col < 6; col++){
+      if((col < 5) && (row < 7) && ((g[col]>>row)&1)){
+        LCD_Pixel(fg);
+      }else{
+        LCD_Pixel(bg);
+      }
+    }
+  }
+}
+
+// Draws a full text line (21 chars wide), padding with blanks so old text is erased
+void LCD_Line(uint8_t y, const char *s, uint16_t fg, uint16_t bg){
+  uint8_t i;
+  for(i = 0; i < LCD_COLS; i++){
+    LCD_DrawChar((uint8_t)(i*6), y, *s ? *s : ' ', fg, bg);
+    if(*s){ s++; }
+  }
+}
+
+// small string builders (no sprintf needed)
+static uint8_t Cat(char *b, uint8_t i, const char *s){
+  while(*s){ b[i++] = *s++; }
+  b[i] = 0;
+  return i;
+}
+static uint8_t CatDec(char *b, uint8_t i, uint32_t n){
+  char t[10];
+  uint8_t k = 0;
+  do{ t[k++] = (char)('0' + n%10); n /= 10; }while(n);
+  while(k){ b[i++] = t[--k]; }
+  b[i] = 0;
+  return i;
+}
+
+// Draws the fixed text of the screen (used by LCD_Init and again after the SPI benchmark)
+void LCD_DrawFixed(void){
+  LCD_Line(0, "TRAFFIC MONITOR", COLOR_YELLOW, COLOR_BLACK);
+  LCD_Line(14, "NORTH       SOUTH", COLOR_CYAN, COLOR_BLACK);
+  LCD_Line(104, "TIME:", COLOR_CYAN, COLOR_BLACK);
+  LCD_Line(130, "LAST VIOLATION:", COLOR_CYAN, COLOR_BLACK);
+}
+
+// Resets and configures the LCD, then draws the fixed parts of the screen.
+// Call after PLL_Init and SysTick_Init.
+void LCD_Init(void){
+  const uint8_t *p = LCD_InitCmds;
+  uint8_t cmd, n;
+  SSI1_Init();
+  LCD_RESET = 0x40; // hardware reset pulse
+  SysTick_Wait10ms(1);
+  LCD_RESET = 0;
+  SysTick_Wait10ms(1);
+  LCD_RESET = 0x40;
+  SysTick_Wait10ms(12);
+  while((cmd = *p++) != 0){
+    n = *p++;
+    LCD_Cmd(cmd);
+    if(n & 0x80){
+      SysTick_Wait10ms(*p++);
+    }else{
+      while(n--){ LCD_Data(*p++); }
+    }
+  }
+  LCD_FillRect(0, 0, LCD_W, LCD_H, COLOR_BLACK);
+  LCD_DrawFixed();
+}
+
+// Redraws the changing parts of the screen. Takes only a few ms.
+void LCD_ShowStatus(void){
+  static uint32_t lastOut = 0xFFFFFFFF;
+  char line[24];
+  uint8_t i;
+  uint16_t c;
+  if(CurrentOut != lastOut){ // light boxes only when the lights change
+    lastOut = CurrentOut;
+    c = (CurrentOut&0x04) ? COLOR_RED : (CurrentOut&0x02) ? COLOR_YELLOW : COLOR_GREEN;
+    LCD_FillRect(2, 26, 58, 30, c); // north
+    c = (CurrentOut&0x20) ? COLOR_RED : (CurrentOut&0x10) ? COLOR_YELLOW : COLOR_GREEN;
+    LCD_FillRect(68, 26, 58, 30, c); // south
+  }
+  i = Cat(line, 0, "DIST: ");
+  if(LastDistance == NO_ECHO){
+    Cat(line, i, "NO ECHO");
+  }else{
+    i = CatDec(line, i, LastDistance);
+    Cat(line, i, " CM");
+  }
+  LCD_Line(64, line, COLOR_WHITE, COLOR_BLACK);
+  LCD_Line(76, CarDetected ? "CAR: YES" : "CAR: NO", CarDetected ? COLOR_RED : COLOR_GREEN, COLOR_BLACK);
+  i = Cat(line, 0, "VIOLATIONS: ");
+  CatDec(line, i, ViolationCount);
+  LCD_Line(88, line, COLOR_WHITE, COLOR_BLACK);
+  LCD_Line(114, NowText, COLOR_WHITE, COLOR_BLACK);
+  LCD_Line(142, LastViolationText, COLOR_WHITE, COLOR_BLACK);
+  if(CarDetected && (CurrentOut&0x20)){ // south red
+    LCD_Line(152, "*** VIOLATION! ***", COLOR_RED, COLOR_BLACK);
+  }else{
+    LCD_Line(152, "", COLOR_WHITE, COLOR_BLACK);
+  }
+}
+
+// =====================================================================
+// [METRICS] Performance measurement (used for the experimental analysis)
+// Four metrics, all timed with SysTick (80 counts = 1 us):
+//  1. Transfer duration: how long a fixed payload takes on each protocol
+//     (startup benchmark, results shown on the UART monitor for a few seconds)
+//  2. Data rate and efficiency: payload bytes / duration, compared with the
+//     theoretical line rate of each protocol
+//  3. CPU time per 100 ms slot: time spent inside the UART, I2C and SPI
+//     code while the traffic light runs (min / max / average)
+//  4. Communication errors: I2C failed transfers and UART RX errors
+// Slot overruns (communication work longer than the 60 ms pad) show whether
+// the 100 ms light timing is still accurate.
+// =====================================================================
+#define BENCH_UART_BYTES 100 // bytes sent in the UART benchmark
+#define BENCH_I2C_READS 20 // 7-byte RTC reads averaged in the I2C benchmark
+#define BENCH_I2C_BYTES 7 // data bytes per RTC read
+#define BENCH_SPI_BYTES ((uint32_t)LCD_W * LCD_H * 2) // full-screen fill, 2 bytes per pixel
+#define BENCH_HOLD_10MS 800 // how long the report stays on the terminal (800 = 8 s, 0 = skip)
+#define UART_THEORY_BPS 11520 // 115200 baud / 10 bits per byte (start + 8 data + stop)
+#define I2C_THEORY_BPS 11111 // 100 kHz / 9 clocks per byte (8 data + ACK)
+#define SPI_THEORY_BPS 1250000 // 10 MHz / 8 clocks per byte
+
+typedef struct {
+  uint32_t last; // latest value (us)
+  uint32_t min; // smallest value (us)
+  uint32_t max; // largest value (us)
+  uint32_t sum; // sum of all values (us), average = sum / n
+  uint32_t n; // number of values
+} Stat;
+
+Stat StatUart = {0, 0xFFFFFFFF, 0, 0, 0}; // UART monitor redraw, per slot
+Stat StatI2c = {0, 0xFFFFFFFF, 0, 0, 0}; // 7-byte RTC read, per slot
+Stat StatSpi = {0, 0xFFFFFFFF, 0, 0, 0}; // LCD refresh, per slot
+Stat StatBusy = {0, 0xFFFFFFFF, 0, 0, 0}; // all communication work, per slot
+uint32_t SlotOverruns = 0; // slots where the communication work took longer than 60 ms
+uint32_t RtcReadCounts = 0; // SysTick counts used by the last RTC read in UART_ShowStatus
+
+// startup benchmark results (watch these in the debugger or read them on the terminal)
+uint32_t Bench_UartUs = 0; // 100 bytes over UART0
+uint32_t Bench_I2cUs = 0; // one 7-byte read from the DS3231 (average)
+uint32_t Bench_SpiUs = 0; // 40960 bytes over SSI1 (full-screen fill)
+uint32_t Bench_I2cFail = 0; // failed reads during the I2C benchmark
+
+static uint32_t Stopwatch_Start(void){
+  NVIC_ST_RELOAD_R = 0x00FFFFFF; // SysTick free-runs as a stopwatch (max 209 ms)
+  NVIC_ST_CURRENT_R = 0;
+  return NVIC_ST_CURRENT_R;
+}
+
+static uint32_t Stopwatch_Counts(uint32_t t0){
+  return (t0 - NVIC_ST_CURRENT_R)&0x00FFFFFF;
+}
+
+static void Stat_Add(Stat *s, uint32_t us){
+  s->last = us;
+  if(us < s->min){ s->min = us; }
+  if(us > s->max){ s->max = us; }
+  s->sum += us;
+  s->n++;
+}
+
+static uint32_t Stat_Avg(const Stat *s){
+  return s->n ? (s->sum / s->n) : 0;
+}
+
+static uint32_t Rate_BytesPerSec(uint32_t bytes, uint32_t us){
+  if(us == 0){ return 0; }
+  return (uint32_t)(((uint64_t)bytes * 1000000u) / us);
+}
+
+// One line of the benchmark report, e.g. "UART: 100 B in 8681 us = 11519 B/s (99% of 11520)"
+static void Bench_PrintLine(const char *name, uint32_t bytes, uint32_t us, uint32_t theory){
+  uint32_t rate = Rate_BytesPerSec(bytes, us);
+  UART0_OutString(name);
+  UART0_OutUDec(bytes);
+  UART0_OutString(" B in ");
+  UART0_OutUDec(us);
+  UART0_OutString(" us = ");
+  UART0_OutUDec(rate);
+  UART0_OutString(" B/s (");
+  UART0_OutUDec(rate * 100 / theory);
+  UART0_OutString("% of ");
+  UART0_OutUDec(theory);
+  UART0_OutString(")\r\n");
+}
+
+// Runs once at startup, before the traffic light cycle begins, so it does not disturb the light timing. Call after UART0_Init, I2C1_Init, LCD_Init and the RTC setup.
+void Metrics_Benchmark(void){
+  uint32_t t0, sum, good, err, i;
+  // UART: BENCH_UART_BYTES bytes, then wait until the last bit has left the pin
+  t0 = Stopwatch_Start();
+  for(i = 0; i < BENCH_UART_BYTES; i++){
+    UART0_OutChar('U'); // 0x55 = alternating bits, easy to see on a scope
+  }
+  while(UART0_FR_R&UART_FR_BUSY){}
+  Bench_UartUs = Stopwatch_Counts(t0)/80;
+  // I2C: average of several 7-byte reads, failed reads are counted but not averaged
+  sum = 0;
+  good = 0;
+  Bench_I2cFail = 0;
+  for(i = 0; i < BENCH_I2C_READS; i++){
+    t0 = Stopwatch_Start();
+    err = RTC_GetTime(&RTC_Now);
+    if(err == 0){
+      sum += Stopwatch_Counts(t0);
+      good++;
+    }else{
+      Bench_I2cFail++;
+    }
+  }
+  Bench_I2cUs = good ? ((sum / good) / 80) : 0;
+  // SPI: fill the whole screen, then wait until the last byte has been clocked out
+  t0 = Stopwatch_Start();
+  LCD_FillRect(0, 0, LCD_W, LCD_H, COLOR_BLACK);
+  while(SSI1_SR_R&SSI_SR_BSY){}
+  Bench_SpiUs = Stopwatch_Counts(t0)/80;
+  LCD_DrawFixed(); // put the fixed text back after the fill
+  // report on the terminal
+  UART0_OutString("\033[2J\033[H");
+  UART0_OutString("=== Protocol benchmark ===\r\n");
+  Bench_PrintLine("UART: ", BENCH_UART_BYTES, Bench_UartUs, UART_THEORY_BPS);
+  Bench_PrintLine("I2C : ", BENCH_I2C_BYTES, Bench_I2cUs, I2C_THEORY_BPS);
+  Bench_PrintLine("SPI : ", BENCH_SPI_BYTES, Bench_SpiUs, SPI_THEORY_BPS);
+  UART0_OutString("I2C failed reads: ");
+  UART0_OutUDec(Bench_I2cFail);
+  UART0_OutString(" of ");
+  UART0_OutUDec(BENCH_I2C_READS);
+  UART0_OutString("\r\n");
+  SysTick_Wait10ms(BENCH_HOLD_10MS);
+}
+
+//redraws the status screen in place using ANSI escape codes
+// \033[2J = clear screen, \033[H = cursor home, \033[K = clear to end of line,
+// \033[J = clear to end of screen
+void UART_ShowStatus(void){
+  uint32_t southRed = CurrentOut & 0x20; // PB5 = south red
+  uint32_t s0;
+  UART0_OutString("\033[H");
+  UART0_OutString("=== Traffic Light Monitor ===\033[K\r\n");
+
+  UART0_OutString("North light : ");
+  UART0_OutString((CurrentOut&0x04) ? "RED" : (CurrentOut&0x02) ? "YELLOW" : "GREEN");
+  UART0_OutString("\033[K\r\n");
+
+  UART0_OutString("South light : ");
+  UART0_OutString((CurrentOut&0x20) ? "RED" : (CurrentOut&0x10) ? "YELLOW" : "GREEN");
+  UART0_OutString("\033[K\r\n");
+
+  UART0_OutString("Distance    : ");
+  if(LastDistance == NO_ECHO){
+    UART0_OutString("no echo");
+  }else{
+    UART0_OutUDec(LastDistance);
+    UART0_OutString(" cm");
+  }
+  UART0_OutString("\033[K\r\n");
+
+  UART0_OutString("Car detected: ");
+  UART0_OutString(CarDetected ? "YES" : "NO");
+  UART0_OutString("\033[K\r\n");
+
+  // [I2C] date/time from the RTC, violation count and last violation time
+  UART0_OutString("Date/Time   : ");
+  s0 = NVIC_ST_CURRENT_R; // [METRICS] SysTick is free-running here (started in Wait100ms_CheckSensor)
+  RTC_Error = RTC_GetTime(&RTC_Now);
+  RtcReadCounts = (s0 - NVIC_ST_CURRENT_R)&0x00FFFFFF;
+  if(RTC_Error == 0){
+    RTC_Format(&RTC_Now, NowText);
+    UART0_OutString(NowText);
+  }else{
+    Cat(NowText, 0, "RTC ERROR");
+    UART0_OutString("RTC error");
+  }
+  UART0_OutString("\033[K\r\n");
+
+  UART0_OutString("Violations  : ");
+  UART0_OutUDec(ViolationCount);
+  UART0_OutString("\033[K\r\n");
+
+  UART0_OutString("Last viol.  : ");
+  UART0_OutString(LastViolationText);
+  UART0_OutString("\033[K\r\n");
+
+  // [INT] proof that reception works: last character typed, how many arrived, how many had errors
+  UART0_OutString("Last key rx  : ");
+  if(RxCount == 0){
+    UART0_OutString("none");
+  }else if((LastRxChar >= 0x20) && (LastRxChar <= 0x7E)){
+    UART0_OutChar((char)LastRxChar);
+  }else{
+    UART0_OutChar('?'); // non-printable key (Enter, Esc, ...)
+  }
+  UART0_OutString("  count ");
+  UART0_OutUDec(RxCount);
+  UART0_OutString("  errors ");
+  UART0_OutUDec(RxErrors);
+  UART0_OutString("\033[K\r\n");
+
+  // [METRICS] average time per slot spent in each protocol, and slots that ran long
+  UART0_OutString("Busy (us)   : UART ");
+  UART0_OutUDec(Stat_Avg(&StatUart));
+  UART0_OutString(" I2C ");
+  UART0_OutUDec(Stat_Avg(&StatI2c));
+  UART0_OutString(" SPI ");
+  UART0_OutUDec(Stat_Avg(&StatSpi));
+  UART0_OutString("\033[K\r\n");
+
+  UART0_OutString("Overruns    : ");
+  UART0_OutUDec(SlotOverruns);
+  UART0_OutString("\033[K\r\n\r\n");
+
+  if(CarDetected && southRed){
+    UART0_OutString("*** ALERT: VIOLATION OCCURRED! Car detected during RED light ***");
+  }
+  UART0_OutString("\033[K\r\n\033[J"); // blank the alert line when there is no violation
+}
+
+// Each slot is 40 ms (sensor) + 60 ms (everything else) = 100 ms.
+#define SLOT_REST_COUNTS 4800000 // 60 ms at 80 MHz
+
+// [METRICS] Stores the timing of one slot. tA, tB, tC are SysTick counts since the
+// start of the 60 ms part of the slot: after Violation_Check, after UART_ShowStatus
+// and after LCD_ShowStatus.
+static void Metrics_Record(uint32_t tA, uint32_t tB, uint32_t tC){
+  uint32_t uartCounts = tB - tA; // UART_ShowStatus includes the RTC read, take it out
+  if(uartCounts > RtcReadCounts){
+    uartCounts -= RtcReadCounts;
+  }
+  Stat_Add(&StatUart, uartCounts/80);
+  if(RTC_Error == 0){ // only successful reads count as an I2C transfer time
+    Stat_Add(&StatI2c, RtcReadCounts/80);
+  }
+  Stat_Add(&StatSpi, (tC - tB)/80);
+  Stat_Add(&StatBusy, tC/80);
+  if(tC > SLOT_REST_COUNTS){
+    SlotOverruns++;
+  }
+}
+
+// Waits time x 100 ms, checking the sensor every 100 ms
+void Wait100ms_CheckSensor(uint32_t time){
+  uint32_t t0, tA, tB, tC;
+  while(time){
+    Sensor_Update(); // takes exactly 40 ms
+    NVIC_ST_RELOAD_R = 0x00FFFFFF; // SysTick as a stopwatch for the rest of the slot
+    NVIC_ST_CURRENT_R = 0;
+    t0 = NVIC_ST_CURRENT_R;
+    Violation_Check(); // [I2C] timestamp new violations (I2C only used on an event)
+    tA = (t0 - NVIC_ST_CURRENT_R)&0x00FFFFFF;
+    UART_ShowStatus(); // roughly 20 ms at 115200 baud (+ ~1 ms RTC read)
+    tB = (t0 - NVIC_ST_CURRENT_R)&0x00FFFFFF;
+    LCD_ShowStatus(); // [SPI] update the LCD (roughly 15-20 ms)
+    tC = (t0 - NVIC_ST_CURRENT_R)&0x00FFFFFF;
+    Metrics_Record(tA, tB, tC); // [METRICS] time spent in each protocol this slot
+    while(((t0 - NVIC_ST_CURRENT_R)&0x00FFFFFF) < SLOT_REST_COUNTS){} // pad to 60 ms
+    time--;
+  }
+}
+
+struct State {
+  uint32_t Out; // 6-bit output to the lights
+  uint32_t Time; // how long to stay, in units of 100 ms
+  uint8_t Next;}; // next state (always the same: fixed cycle)
+typedef const struct State STyp;
+#define goW 0
+#define waitW 1
+#define allRedW 2
+#define goS 3
+#define waitS 4
+#define allRedS 5
+#define GREEN_TIME 300 // green time in units of 100 ms (300 = 30 s)
+STyp FSM[6]={
+  {0x21, GREEN_TIME, waitW}, // north green, south red 30 s
+  {0x22, 20, allRedW}, // north yellow, south red 2 s
+  {0x24, 10, goS}, // All red (clearance) 1 s
+  {0x0C, GREEN_TIME, waitS}, // south green, north red 30 s
+  {0x14, 20, allRedS}, // south yellow, north red 2 s
+  {0x24, 10, goW}}; // All red (clearance) 1 s
+
+int main(void){
+  uint8_t n; // state number
+  PLL_Init(Bus80MHz); // initialize 80 MHz system clock
+  SysTick_Init(); // initialize SysTick timer
+  SYSCTL_RCGCGPIO_R |= 0x3A; // activate clock for Port F, E, D and B
+  // allow time for clock to stabilize
+  while((SYSCTL_PRGPIO_R&0x3A) != 0x3A){};
+
+  GPIO_PORTB_DIR_R |= 0x3F; // make PB5-0 out
+  GPIO_PORTB_AFSEL_R &= ~0x3F; // disable alt funct on PB5-0
+  GPIO_PORTB_DEN_R |= 0x3F; // enable digital I/O on PB5-0
+  GPIO_PORTB_PCTL_R &= ~0x00FFFFFF; // configure PB5-0 as GPIO
+  GPIO_PORTB_AMSEL_R &= ~0x3F; // disable analog functionality on PB5-0
+
+  GPIO_PORTE_DIR_R &= ~0x08; // make PE3 (Echo) in
+  GPIO_PORTE_DIR_R |= 0x04; // make PE2 (Trig) out
+  GPIO_PORTE_AFSEL_R &= ~0x0C; // disable alt funct on PE3-2
+  GPIO_PORTE_DEN_R |= 0x0C; // enable digital I/O on PE3-2
+  GPIO_PORTE_PCTL_R &= ~0x0000FF00; // configure PE3-2 as GPIO
+  GPIO_PORTE_AMSEL_R &= ~0x0C; // disable analog functionality on PE3-2
+  TRIG = 0; // Trig starts low
+
+  GPIO_PORTF_DIR_R |= 0x08; // make PF3 (green LED) out
+  GPIO_PORTF_AFSEL_R &= ~0x08; // disable alt funct on PF3
+  GPIO_PORTF_DEN_R |= 0x08; // enable digital I/O on PF3
+  GPIO_PORTF_PCTL_R &= ~0x0000F000; // configure PF3 as GPIO
+  GPIO_PORTF_AMSEL_R &= ~0x08; // disable analog functionality on PF3
+  DETECT_LED = 0; // green LED starts off
+
+  UART0_Init(); // also arms the UART0 receive interrupt (interrupts are enabled out of reset)
+  I2C1_Init(); // [I2C] PA6/PA7 -> I2C1, 100 kHz
+  LCD_Init(); // [SPI] SSI1 on PD0-3 + ST7735 init
+  SysTick_Wait10ms(30); // [I2C] DS3231 ignores I2C for ~250 ms after power-up
+#if RTC_SET_ON_BOOT
+  RTC_Error = RTC_SetTime(&RTC_Initial); // [I2C] program the clock (one run only)
+#elif RTC_AUTO_SET
+  RTC_Error = RTC_AutoSet(); // [I2C] set the clock from the build time if it lost power
+#endif
+  Metrics_Benchmark(); // [METRICS] time UART, I2C and SPI transfers once, show the report
+  UART0_OutString("\033[2J"); //clear terminal once startup
+
+  n = goW; // initial state: Green north; Red south
+  while(1){
+    CurrentOut = FSM[n].Out;
+    LIGHT = FSM[n].Out; // set lights to current state's Out value
+    Wait100ms_CheckSensor(FSM[n].Time); // wait, checking the sensor meanwhile
+    n = FSM[n].Next; // move to the next state in the cycle
+  }
+}
